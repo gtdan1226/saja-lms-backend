@@ -1,6 +1,8 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
+const { exec } = require("child_process");
 const dns = require("dns");
 dns.setDefaultResultOrder("ipv4first");
 const { createHash, randomUUID, randomBytes, pbkdf2Sync } = require("crypto");
@@ -135,6 +137,9 @@ const r2 = R2_ENDPOINT && R2_ACCESS_KEY_ID
       credentials: { accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY },
     })
   : null;
+
+// 업로드 후 faststart 처리 작업 상태 (in-memory, 재시작 시 초기화)
+const processVideoJobs = new Map();
 
 async function generateR2PlaybackUrl(courseId, chapterId) {
   if (!r2) return null;
@@ -299,6 +304,12 @@ function migrateDb(db) {
   }
   if (!db.board) db.board = {};
   if (!db.questions) db.questions = [];
+  // backfill sharedInviteToken for existing courses (deterministic — no DB write needed)
+  if (Array.isArray(db.courses)) {
+    for (const c of db.courses) {
+      if (!c.sharedInviteToken) c.sharedInviteToken = sha256hex(`course-shared-invite:${c.id}`).slice(0, 32);
+    }
+  }
   if ((db.schemaVersion || 1) >= 2) return db;
   // v1 → v2
   if (db.user && !db.users) { db.users = [db.user]; delete db.user; }
@@ -434,8 +445,9 @@ function toAdminState(db) {
     const enrolledIds = enrollment?.courseIds || [];
     const enrolledCourses = db.courses.filter((c) => enrolledIds.includes(c.id)).map((c) => {
       const total = c.chapters.length;
+      const started = c.chapters.filter((ch) => (db.progress[`${user.id}:${c.id}:${ch.id}`] || 0) >= 1).length;
       const done = c.chapters.filter((ch) => (db.progress[`${user.id}:${c.id}:${ch.id}`] || 0) >= 100).length;
-      return { id: c.id, title: c.title, room: c.room, progress: total ? Math.round((done / total) * 100) : 0 };
+      return { id: c.id, title: c.title, room: c.room, total, started, done, progress: total ? Math.round((done / total) * 100) : 0 };
     });
     const latestInvite = db.invitations.filter((i) => i.userId === user.id && i.status === "sent")[0] || null;
     return {
@@ -694,6 +706,116 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  // ── Auth: register via course shared invite ──
+  if (req.method === "POST" && url.pathname === "/api/auth/course-register") {
+    const body = await readJson(req);
+    const courseToken = String(body.courseToken || "").trim();
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    const name = String(body.name || "").trim();
+    const phone = String(body.phone || "").trim();
+    const privacyConsent = !!body.privacyConsent;
+    if (!courseToken) { fail(400, "유효하지 않은 강의 초대 링크입니다."); return; }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { fail(400, "올바른 이메일을 입력하세요."); return; }
+    if (!password || password.length < 8) { fail(400, "비밀번호는 8자 이상이어야 합니다."); return; }
+    if (!privacyConsent) { fail(400, "개인정보 수집에 동의해야 합니다."); return; }
+    try {
+      let setCookie;
+      await updateDb((current) => {
+        const course = current.courses.find((c) => c.sharedInviteToken === courseToken);
+        if (!course) throw httpError(404, "유효하지 않은 강의 초대 링크입니다.");
+        let user = current.users.find((u) => u.email === email);
+        if (user && user.passwordHash) throw httpError(409, "이미 가입된 이메일입니다. 로그인해 주세요.");
+        const salt = randomBytes(32).toString("hex");
+        const hash = sha256hex(salt + password);
+        if (!user) {
+          user = {
+            id: `user_${randomBytes(6).toString("hex")}`,
+            name: name || email.split("@")[0],
+            email, phone,
+            memberId: `LMS-${randomBytes(3).toString("hex").toUpperCase()}`,
+            role: "student",
+            createdAt: new Date().toISOString(),
+            passwordHash: hash, passwordSalt: salt,
+            privacyConsent: true, privacyConsentAt: new Date().toISOString(),
+          };
+          current.users.push(user);
+        } else {
+          user.passwordHash = hash; user.passwordSalt = salt;
+          if (name) user.name = name;
+          if (phone) user.phone = phone;
+          user.privacyConsent = true; user.privacyConsentAt = new Date().toISOString();
+        }
+        let enrollment = current.enrollments.find((e) => e.userId === user.id);
+        if (!enrollment) {
+          enrollment = {
+            id: `enr_${randomUUID()}`, userId: user.id, orderNo: `COURSE-INVITE-${Date.now()}`,
+            buyerName: user.name, buyerEmail: email, paidAt: formatNow(),
+            courseIds: [course.id], emailVerified: true, contractSigned: false,
+            status: "active", activatedAt: new Date().toISOString(),
+            accessExpiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+          };
+          current.enrollments.push(enrollment);
+        } else {
+          if (!enrollment.courseIds.includes(course.id)) enrollment.courseIds.push(course.id);
+          enrollment.emailVerified = true;
+          enrollment.status = "active";
+        }
+        const sessionToken = randomBytes(32).toString("hex");
+        const sessionHash = sha256hex(sessionToken);
+        current.sessions = current.sessions || {};
+        current.sessions[sessionHash] = { userId: user.id, issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString() };
+        setCookie = `clms_session=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}`;
+        addLicenseLog(current, "register", "allowed", `${email} 강의 초대 링크로 회원가입 완료 (${course.title})`, user.id);
+      });
+      ok({ ok: true, redirect: `${appUrl}/student.html` }, setCookie);
+    } catch (e) { fail(e.status || 500, e.message); }
+    return;
+  }
+
+  // ── Auth: course-login (기존 회원이 공통 초대 링크로 수강 등록) ──
+  if (req.method === "POST" && url.pathname === "/api/auth/course-login") {
+    const body = await readJson(req);
+    const courseToken = String(body.courseToken || "").trim();
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    if (!courseToken) { fail(400, "유효하지 않은 강의 초대 링크입니다."); return; }
+    if (!email || !password) { fail(400, "이메일과 비밀번호를 입력해 주세요."); return; }
+    let setCookie = null;
+    try {
+      await updateDb((current) => {
+        const course = current.courses.find((c) => c.sharedInviteToken === courseToken);
+        if (!course) throw httpError(404, "유효하지 않은 강의 초대 링크입니다.");
+        const user = current.users.find((u) => u.email === email);
+        if (!user) throw httpError(404, "등록되지 않은 이메일입니다.");
+        if (!user.passwordHash) throw httpError(401, "초대 링크를 통해 먼저 회원가입을 완료해 주세요.");
+        if (!verifyPw(password, user.passwordSalt, user.passwordHash)) throw httpError(401, "비밀번호가 올바르지 않습니다.");
+        let enrollment = current.enrollments.find((e) => e.userId === user.id);
+        if (!enrollment) {
+          enrollment = {
+            id: `enr_${randomUUID()}`, userId: user.id, orderNo: `COURSE-INVITE-${Date.now()}`,
+            buyerName: user.name, buyerEmail: email, paidAt: formatNow(),
+            courseIds: [course.id], emailVerified: true, contractSigned: false,
+            status: "active", activatedAt: new Date().toISOString(),
+            accessExpiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+          };
+          current.enrollments.push(enrollment);
+        } else {
+          if (!enrollment.courseIds.includes(course.id)) enrollment.courseIds.push(course.id);
+          enrollment.status = "active";
+        }
+        const sessionToken = randomBytes(32).toString("hex");
+        const sessionHash = sha256hex(sessionToken);
+        current.sessions = current.sessions || {};
+        current.sessions[sessionHash] = { userId: user.id, issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString() };
+        setCookie = `clms_session=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}`;
+        addLicenseLog(current, "login", "allowed", `${email} 기존 회원 강의 초대 링크로 수강 등록 (${course.title})`, user.id);
+      });
+      ok({ ok: true, redirect: `${appUrl}/student.html` }, setCookie);
+    } catch (e) { fail(e.status || 500, e.message); }
+    return;
+  }
+
   // ── Auth: login (email + password + device) ──
   if (req.method === "POST" && url.pathname === "/api/auth/login") {
     const body = await readJson(req);
@@ -767,6 +889,21 @@ async function handleApi(req, res, url) {
     const token = parseCookies(req.headers.cookie).clms_admin;
     if (token) await updateDb((current) => { delete current.adminSessions[tokenHash(token)]; });
     ok({ ok: true }, clearCookie("clms_admin"));
+    return;
+  }
+
+  // ── Course shared invite: redirect to register page ──
+  if (req.method === "GET" && url.pathname.startsWith("/invite/course/")) {
+    const token = url.pathname.replace("/invite/course/", "");
+    const db = await readDb();
+    // ensure existing courses have a token
+    const course = db.courses.find((c) => c.sharedInviteToken === token);
+    if (!course) {
+      res.writeHead(302, { Location: `${appUrl}/login.html?error=${encodeURIComponent("유효하지 않은 강의 초대 링크입니다.")}` });
+      res.end(); return;
+    }
+    res.writeHead(302, { Location: `${appUrl}/register.html?courseToken=${encodeURIComponent(token)}&courseName=${encodeURIComponent(course.title)}` });
+    res.end();
     return;
   }
 
@@ -1151,6 +1288,28 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  // ── Admin: delete student ──
+  if (req.method === "DELETE" && /^\/api\/admin\/students\/[^/]+$/.test(url.pathname)) {
+    const userId = url.pathname.split("/").pop();
+    const db = await updateDb((current) => {
+      requireAdmin(req, current);
+      const idx = current.users.findIndex((u) => u.id === userId);
+      if (idx === -1) throw httpError(404, "사용자를 찾을 수 없습니다.");
+      current.users.splice(idx, 1);
+      current.enrollments = (current.enrollments || []).filter((e) => e.userId !== userId);
+      current.submissions = (current.submissions || []).filter((s) => s.userId !== userId);
+      current.practiceLogs = (current.practiceLogs || []).filter((l) => l.userId !== userId);
+      current.contractSignatures = (current.contractSignatures || []).filter((c) => c.userId !== userId);
+      if (current.drm?.activeSessions?.[userId]) delete current.drm.activeSessions[userId];
+      if (current.drm?.deviceMap?.[userId]) delete current.drm.deviceMap[userId];
+      Object.keys(current.sessions || {}).forEach((hash) => {
+        if (current.sessions[hash].userId === userId) delete current.sessions[hash];
+      });
+    });
+    ok(toAdminState(db));
+    return;
+  }
+
   // ── Admin: issue student session without device slot (for testing) ──
   if (req.method === "POST" && url.pathname === "/api/admin/students/impersonate") {
     const body = await readJson(req);
@@ -1246,6 +1405,55 @@ async function handleApi(req, res, url) {
     if (!body.courseId || !body.chapterId) { fail(400, "courseId와 chapterId가 필요합니다."); return; }
     const result = await generateR2UploadUrl(body.courseId, body.chapterId, body.contentType);
     ok(result);
+    return;
+  }
+
+  // ── Admin: R2 process-video (faststart 처리) ──
+  if (req.method === "POST" && url.pathname === "/api/admin/r2/process-video") {
+    const db = await readDb();
+    try { requireAdmin(req, db); } catch (e) { fail(e.status, e.message); return; }
+    if (!r2) { fail(503, "R2 미연결"); return; }
+    const body = await readJson(req);
+    const { courseId, chapterId } = body;
+    if (!courseId || !chapterId) { fail(400, "courseId와 chapterId가 필요합니다."); return; }
+    const key = `videos/${courseId}/${chapterId}/video.mp4`;
+    const jobId = randomBytes(8).toString("hex");
+    processVideoJobs.set(jobId, { status: "processing", key, startedAt: new Date().toISOString() });
+    ok({ jobId });
+    // 백그라운드에서 처리
+    (async () => {
+      const tmpDir = path.join(os.tmpdir(), `lms-fstart-${jobId}`);
+      const tmpIn = path.join(tmpDir, "in.mp4");
+      const tmpOut = path.join(tmpDir, "out.mp4");
+      try {
+        fs.mkdirSync(tmpDir, { recursive: true });
+        // 1. 다운로드
+        const { Body, ContentLength } = await r2.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: key }));
+        const { Readable } = require("stream");
+        await new Promise((res, rej) => Readable.from(Body).pipe(fs.createWriteStream(tmpIn)).on("finish", res).on("error", rej));
+        // 2. faststart
+        await new Promise((res, rej) => exec(`ffmpeg -y -i "${tmpIn}" -movflags faststart -c copy "${tmpOut}"`, (err) => err ? rej(err) : res()));
+        // 3. 재업로드
+        const outSize = fs.statSync(tmpOut).size;
+        await r2.send(new PutObjectCommand({ Bucket: R2_BUCKET, Key: key, Body: fs.createReadStream(tmpOut), ContentType: "video/mp4", ContentLength: outSize }));
+        processVideoJobs.set(jobId, { status: "done", key, doneAt: new Date().toISOString() });
+      } catch (e) {
+        processVideoJobs.set(jobId, { status: "error", key, error: e.message });
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    })();
+    return;
+  }
+
+  // ── Admin: R2 process-video 상태 조회 ──
+  if (req.method === "GET" && url.pathname.startsWith("/api/admin/r2/process-status/")) {
+    const db = await readDb();
+    try { requireAdmin(req, db); } catch (e) { fail(e.status, e.message); return; }
+    const jobId = url.pathname.split("/").pop();
+    const job = processVideoJobs.get(jobId);
+    if (!job) { fail(404, "작업을 찾을 수 없습니다."); return; }
+    ok(job);
     return;
   }
 
@@ -1475,7 +1683,21 @@ async function handleApi(req, res, url) {
         subtitle: body.subtitle || "",
         artClass: "",
         chapters: [],
+        sharedInviteToken: randomBytes(16).toString("hex"),
       });
+    });
+    ok(toAdminState(db));
+    return;
+  }
+
+  // ── Admin: reset course shared invite token ──
+  if (req.method === "POST" && /^\/api\/admin\/courses\/[^/]+\/reset-invite-token$/.test(url.pathname)) {
+    const courseId = url.pathname.split("/")[4];
+    const db = await updateDb((current) => {
+      requireAdmin(req, current);
+      const course = current.courses.find((c) => c.id === courseId);
+      if (!course) throw httpError(404, "강의를 찾을 수 없습니다.");
+      course.sharedInviteToken = randomBytes(16).toString("hex");
     });
     ok(toAdminState(db));
     return;
