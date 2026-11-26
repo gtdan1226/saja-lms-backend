@@ -23,7 +23,7 @@ const GMAIL_CLIENT_ID = process.env.GMAIL_CLIENT_ID || "";
 const GMAIL_CLIENT_SECRET = process.env.GMAIL_CLIENT_SECRET || "";
 const GMAIL_REFRESH_TOKEN = process.env.GMAIL_REFRESH_TOKEN || "";
 const GMAIL_FROM = process.env.GMAIL_FROM || "";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "carnival-lion-admin-2026";
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 
 const port = Number(process.env.PORT || 8941);
 const bindHost = process.env.BIND_HOST || (process.env.RAILWAY_ENVIRONMENT ? "0.0.0.0" : "127.0.0.1");
@@ -47,7 +47,6 @@ function fetchWithTimeout(url, opts, timeoutMs = 15000) {
 }
 
 async function getGmailAccessToken() {
-  console.log(`[mail] fetching OAuth token... client=${GMAIL_CLIENT_ID.slice(0,10)} rt=${GMAIL_REFRESH_TOKEN.slice(0,12)}`);
   const resp = await fetchWithTimeout("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -58,20 +57,22 @@ async function getGmailAccessToken() {
       grant_type: "refresh_token",
     }),
   });
-  const text = await resp.text();
-  console.log(`[mail] OAuth token response ${resp.status}: ${text.slice(0, 300)}`);
-  if (!resp.ok) throw new Error(`OAuth token error ${resp.status}: ${text.slice(0, 200)}`);
-  const data = JSON.parse(text);
-  console.log("[mail] OAuth token OK");
+  // OAuth response bodies and credential fragments must never enter logs/errors.
+  if (!resp.ok) throw new Error(`OAuth token error ${resp.status}`);
+  const data = await resp.json();
+  if (!data.access_token) throw new Error("OAuth response missing access token");
   return data.access_token;
 }
 
 async function sendMail(to, subject, html) {
   if (!mailReady) { console.log("[mail] skipped: credentials not configured"); return { skipped: true }; }
-  console.log(`[mail] sending to ${to}: ${subject}`);
+  console.log("[mail] sending approved LMS notification");
   const accessToken = await getGmailAccessToken();
+  if (GMAIL_FROM !== "shuffleland@shuffleland.com") throw new Error("Business sender required");
+  const profileResponse = await fetchWithTimeout("https://gmail.googleapis.com/gmail/v1/users/me/profile", { headers: { Authorization: `Bearer ${accessToken}` } });
+  if (!profileResponse.ok || (await profileResponse.json()).emailAddress !== GMAIL_FROM) throw new Error("Business sender identity mismatch");
   const b64Subject = Buffer.from(subject).toString("base64");
-  const fromName = Buffer.from("카니발 라이언 LMS").toString("base64");
+  const fromName = Buffer.from("셔플랜드 클래스").toString("base64");
   const rawMessage = [
     `From: =?UTF-8?B?${fromName}?= <${GMAIL_FROM}>`,
     `To: ${to}`,
@@ -90,7 +91,7 @@ async function sendMail(to, subject, html) {
   });
   const data = await resp.json();
   if (!resp.ok) throw new Error(`Gmail API error: ${JSON.stringify(data.error || data)}`);
-  console.log(`[mail] sent to ${to}, id=${data.id}`);
+  console.log("[mail] send accepted");
   return { sent: true, to, messageId: data.id };
 }
 
@@ -582,13 +583,32 @@ function sendOptions(req, res) {
   res.end();
 }
 
+// Only these application assets may be served. The project root also contains
+// server code, credentials, backup scripts and private data.
+const publicStaticFiles = new Set([
+  "index.html", "login.html", "admin-login.html", "register.html",
+  "admin.html", "student.html", "config.js", "app.js", "admin.js",
+  "student.js", "styles.css",
+]);
+
 function serveStatic(req, res, url) {
-  let pathname = decodeURIComponent(url.pathname);
-  if (pathname === "/") pathname = "/index.html";
-  const target = path.normalize(path.join(__dirname, pathname));
-  if (!target.startsWith(__dirname + path.sep) && target !== __dirname) {
-    res.writeHead(403); res.end("Forbidden"); return;
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, { Allow: "GET, HEAD", "Cache-Control": "no-store" });
+    res.end("Method not allowed"); return;
   }
+  let pathname;
+  try { pathname = decodeURIComponent(url.pathname); }
+  catch {
+    res.writeHead(400, { "Cache-Control": "no-store" });
+    res.end("Bad request"); return;
+  }
+  let filename = pathname === "/" ? "index.html" : pathname.slice(1);
+  if (!filename.includes(".") && publicStaticFiles.has(`${filename}.html`)) filename += ".html";
+  if (!pathname.startsWith("/") || !publicStaticFiles.has(filename)) {
+    res.writeHead(404, { "Cache-Control": "no-store" });
+    res.end("Not found"); return;
+  }
+  const target = path.join(__dirname, filename);
   fs.readFile(target, (err, data) => {
     if (err) { res.writeHead(404); res.end("Not found"); return; }
     const ext = path.extname(target).toLowerCase();
@@ -621,6 +641,24 @@ async function handleApi(req, res, url) {
   if (req.method === "GET" && url.pathname === "/api/health") {
     ok({ ok: true, mode: supabase ? "supabase" : "local-file", supabaseConnected: !!supabase,
          r2Connected: !!r2, mailerConnected: mailReady, appUrl, apiUrl });
+    return;
+  }
+
+  // Read-only owner probe: verifies the sender without sending mail or exposing tokens.
+  if (req.method === "GET" && url.pathname === "/api/admin/integrations") {
+    const db = await readDb();
+    try { requireAdmin(req, db); } catch (e) { fail(e.status || 401, e.message); return; }
+    let accountVerified = false, error = null;
+    if (mailReady) {
+      try {
+        const token = await getGmailAccessToken();
+        const response = await fetchWithTimeout("https://gmail.googleapis.com/gmail/v1/users/me/profile", { headers: { Authorization: `Bearer ${token}` } });
+        const profile = response.ok ? await response.json() : {};
+        accountVerified = response.ok && GMAIL_FROM === "shuffleland@shuffleland.com" && profile.emailAddress === GMAIL_FROM;
+        if (!accountVerified) error = "sender_identity_unverified";
+      } catch (_) { error = "sender_authorization_failed"; }
+    }
+    ok({ mail: { configured: mailReady, accountVerified, from: accountVerified ? GMAIL_FROM : null, error }, externalMessagesSent: 0 });
     return;
   }
 
@@ -870,6 +908,7 @@ async function handleApi(req, res, url) {
 
   // ── Auth: admin login ──
   if (req.method === "POST" && url.pathname === "/api/auth/admin/login") {
+    if (!ADMIN_PASSWORD) { fail(503, "관리자 인증이 설정되지 않았습니다."); return; }
     const body = await readJson(req);
     if (String(body.password || "") !== ADMIN_PASSWORD) {
       await new Promise((r) => setTimeout(r, 600));
@@ -1359,7 +1398,7 @@ async function handleApi(req, res, url) {
     if (!to) { fail(400, "수신 이메일 필요"); return; }
     if (!mailReady) { fail(503, "메일러 미설정 (GMAIL_CLIENT_ID, GMAIL_REFRESH_TOKEN 확인)"); return; }
     try {
-      const info = await sendMail(to, "[카니발 라이언 LMS] 이메일 테스트", "<p>이메일 발송 테스트 메시지입니다.</p>");
+      const info = await sendMail(to, "[셔플랜드 클래스] API 연결 테스트", "<p>셔플랜드 LMS와 업무용 Gmail API의 연결 확인을 위한 본인 계정 테스트 메일입니다.</p>");
       ok({ ok: true, messageId: info.messageId, to });
     } catch (e) {
       fail(500, `메일 발송 실패: ${e.message}`);
@@ -1497,11 +1536,11 @@ async function handleApi(req, res, url) {
     const buyerName = String(body.name || body.buyer_name || body.buyerName || "").trim();
     const orderNo = String(body.order_no || body.orderNo || "").trim();
     const productCodes = (body.products || body.items || []).map((p) => String(p.code || p.prod_code || p.product_code || "").trim()).filter(Boolean);
-    const mappedCourseIds = productCodes.length
-      ? current.courses.filter((c) => productCodes.includes(c.productId)).map((c) => c.id)
-      : current.courses.map((c) => c.id);
     const db = await updateDb((current) => {
       if (!buyerEmail) throw httpError(400, "구매자 이메일이 없습니다.");
+      const mappedCourseIds = productCodes.length
+        ? current.courses.filter((c) => productCodes.includes(c.productId)).map((c) => c.id)
+        : current.courses.map((c) => c.id);
       let user = current.users.find((u) => u.email === buyerEmail);
       if (!user) {
         user = { id: `user_${randomBytes(6).toString("hex")}`, name: buyerName || buyerEmail.split("@")[0],

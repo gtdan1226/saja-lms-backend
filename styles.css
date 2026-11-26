@@ -1228,11 +1228,17 @@ button.chapter-item {
 .sc-status.active { background: var(--mint); color: var(--teal); }
 .sc-status.refunded { background: var(--rose-soft); color: var(--rose); }
 .sc-status.pending { background: var(--amber-soft); color: var(--amber); }
-.sc-courses { display: flex; flex-wrap: wrap; gap: 6px; }
+.sc-courses { display: flex; flex-direction: column; gap: 6px; }
 .mini-pill {
   font-size: 11px; padding: 2px 7px; border-radius: 4px;
   background: var(--blue-soft); color: var(--blue); font-weight: 600;
 }
+.cp-pill { width: 100%; }
+.cp-name { font-size: 11px; font-weight: 600; color: var(--text); margin-bottom: 3px; }
+.cp-bar { height: 6px; background: var(--bg-alt); border-radius: 3px; overflow: hidden; position: relative; }
+.cp-bar-s { position: absolute; height: 100%; background: #bfdbfe; border-radius: 3px; transition: width .3s; }
+.cp-bar-d { position: absolute; height: 100%; background: var(--blue); border-radius: 3px; transition: width .3s; }
+.cp-label { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .sc-footer { display: flex; gap: 10px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
 .live-dot { color: var(--teal); font-weight: 700; }
 .sc-actions { display: flex; gap: 6px; }

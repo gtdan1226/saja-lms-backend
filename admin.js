@@ -81,7 +81,12 @@ function renderStudents(filter = "") {
     const e = s.enrollment;
     const statusClass = !e ? "none" : e.status === "active" ? "active" : e.status === "refunded" ? "refunded" : "pending";
     const statusLabel = !e ? "수강권 없음" : { active: "수강 중", refunded: "환불", pending_invite: "초대 대기", pending_contract: "계약 대기" }[e.status] || e.status;
-    const coursePills = (s.courses || []).map((c) => `<span class="mini-pill">${c.room} ${c.progress}%</span>`).join("");
+    const coursePills = (s.courses || []).map((c) => {
+      const pct = c.total ? Math.round((c.started / c.total) * 100) : 0;
+      const donePct = c.total ? Math.round((c.done / c.total) * 100) : 0;
+      const label = c.started === 0 ? "미시청" : c.done === c.total && c.total > 0 ? `완료 (${c.total}챕터)` : `${c.started}/${c.total}챕터 시청`;
+      return `<div class="cp-pill"><div class="cp-name">${escHtml(c.title)}</div><div class="cp-bar"><div class="cp-bar-s" style="width:${pct}%"></div><div class="cp-bar-d" style="width:${donePct}%"></div></div><div class="cp-label">${label}</div></div>`;
+    }).join("");
     return `
     <div class="student-card" data-uid="${u.id}">
       <div class="sc-top">
@@ -179,6 +184,11 @@ function openStudentModal(userId) {
         <button class="ghost-action micro" onclick="regenInviteLink('${u.id}')">새 초대 링크 생성</button>
         <button class="ghost-action micro" onclick="window.open('${window.CARNIVAL_LION_API_URL || ''}/student.html?preview=${u.id}','_blank')">강의실 화면 보기</button>
       </div>
+    </div>
+    <div class="modal-section" style="border-top:2px solid #fecaca;margin-top:8px;padding-top:16px">
+      <h3 style="color:#b91c1c">위험 구역</h3>
+      <p class="muted-text" style="font-size:12px;margin-bottom:10px">학생 계정·수강 이력·제출 과제를 모두 삭제합니다. 되돌릴 수 없습니다.</p>
+      <button class="ghost-action micro danger" onclick="deleteStudent('${u.id}', '${escHtml(u.name)}', '${escHtml(u.email)}')">학생 삭제</button>
     </div>
     <div class="modal-section">
       <h3>제출 과제 (${submissions.length}건)</h3>
@@ -355,6 +365,17 @@ async function resetContract(userId) {
   renderStudents(document.getElementById("studentSearch").value);
 }
 
+async function deleteStudent(userId, name, email) {
+  if (!confirm(`"${name} (${email})" 학생을 삭제할까요?\n\n계정·수강 이력·제출 과제가 모두 삭제되며 되돌릴 수 없습니다.`)) return;
+  if (!confirm(`정말로 삭제하시겠습니까? 이 작업은 취소할 수 없습니다.`)) return;
+  const res = await apiFetch(`/api/admin/students/${userId}`, { method: "DELETE" });
+  if (!res.ok) { const d = await res.json(); alert(d.error || "삭제 실패"); return; }
+  state = await res.json();
+  document.getElementById("studentModal").close();
+  renderStudents(document.getElementById("studentSearch").value);
+  updateStats();
+}
+
 // ── R2 ────────────────────────────────────────────────────────
 async function renderR2() {
   const statusCard = document.getElementById("r2StatusCard");
@@ -381,19 +402,62 @@ async function loadR2Files() {
       const sizeMB = (f.size / (1024 * 1024)).toFixed(1);
       const keyEsc = escHtml(f.key);
       const keySafe = f.key.replace(/'/g, "\\'");
-      return `<li class="r2-file-item" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--border)">
-        <span class="r2-key" style="flex:1;min-width:0;font-size:13px;word-break:break-all">${keyEsc}</span>
-        <span class="muted-text" style="white-space:nowrap">${sizeMB} MB</span>
-        <span class="muted-text" style="white-space:nowrap">${new Date(f.lastModified).toLocaleDateString("ko-KR")}</span>
-        <div style="display:flex;gap:6px;flex-shrink:0">
-          <button onclick="previewR2Video('${keySafe}')"
-            style="font-size:12px;padding:4px 10px;border:1px solid var(--teal);border-radius:6px;background:transparent;color:var(--teal);cursor:pointer">미리보기</button>
-          <button onclick="deleteR2Video('${keySafe}')"
-            style="font-size:12px;padding:4px 10px;border:1px solid #e53e3e;border-radius:6px;background:transparent;color:#e53e3e;cursor:pointer">삭제</button>
+      // key: videos/{courseId}/{chapterId}/video.mp4
+      const parts = f.key.split("/");
+      const course = (state?.courses || []).find((c) => c.id === parts[1]);
+      const chapter = course?.chapters?.find((ch) => ch.id === parts[2]);
+      const courseName = course ? escHtml(course.title) : escHtml(parts[1] || "");
+      const chapterName = chapter ? escHtml(`${chapter.label} · ${chapter.title}`) : escHtml(parts[2] || "");
+      return `<li class="r2-file-item" style="padding:12px 0;border-bottom:1px solid var(--border)">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <div style="flex:1;min-width:0">
+            <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:2px">${courseName}</div>
+            <div style="font-size:12px;color:var(--muted)">${chapterName}</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all">${keyEsc}</div>
+          </div>
+          <span class="muted-text" style="white-space:nowrap">${sizeMB} MB</span>
+          <span class="muted-text" style="white-space:nowrap">${new Date(f.lastModified).toLocaleDateString("ko-KR")}</span>
+          <div style="display:flex;gap:6px;flex-shrink:0">
+            <button onclick="previewR2Video('${keySafe}')"
+              style="font-size:12px;padding:4px 10px;border:1px solid var(--teal);border-radius:6px;background:transparent;color:var(--teal);cursor:pointer">미리보기</button>
+            <button onclick="reprocessR2Video('${keySafe}')"
+              style="font-size:12px;padding:4px 10px;border:1px solid var(--blue);border-radius:6px;background:transparent;color:var(--blue);cursor:pointer">재처리</button>
+            <button onclick="deleteR2Video('${keySafe}')"
+              style="font-size:12px;padding:4px 10px;border:1px solid #e53e3e;border-radius:6px;background:transparent;color:#e53e3e;cursor:pointer">삭제</button>
+          </div>
         </div>
       </li>`;
     }).join("");
   } catch { list.innerHTML = "<li class='empty-hint'>목록 로드 실패</li>"; }
+}
+
+async function reprocessR2Video(key) {
+  // key 형식: videos/{courseId}/{chapterId}/video.mp4
+  const parts = key.split("/");
+  if (parts.length < 3) { alert("키 형식 오류: " + key); return; }
+  const courseId = parts[1];
+  const chapterId = parts[2];
+  const btn = event.target;
+  btn.disabled = true;
+  btn.textContent = "처리 중...";
+  try {
+    const res = await apiFetch("/api/admin/r2/process-video", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ courseId, chapterId }),
+    });
+    if (!res.ok) { const d = await res.json().catch(() => ({})); alert(d.error || "faststart 요청 실패"); btn.disabled = false; btn.textContent = "재처리"; return; }
+    const { jobId } = await res.json();
+    btn.textContent = "최적화 중...";
+    const poll = setInterval(async () => {
+      try {
+        const r = await apiFetch(`/api/admin/r2/process-status/${jobId}`);
+        const d = await r.json();
+        if (d.status === "done") { clearInterval(poll); btn.disabled = false; btn.textContent = "재처리"; alert("최적화 완료: " + key); }
+        else if (d.status === "error") { clearInterval(poll); btn.disabled = false; btn.textContent = "재처리"; alert("최적화 오류: " + d.error); }
+      } catch { clearInterval(poll); btn.disabled = false; btn.textContent = "재처리"; }
+    }, 3000);
+  } catch (e) { btn.disabled = false; btn.textContent = "재처리"; alert(e.message); }
 }
 
 async function deleteR2Video(key) {
@@ -507,8 +571,46 @@ document.getElementById("r2UploadBtn").addEventListener("click", async () => {
       xhr.send(file);
     });
 
-    status.textContent = "업로드 완료!";
-    status.className = "form-status success";
+    status.textContent = "업로드 완료! faststart 처리 중...";
+    status.className = "form-status";
+
+    // faststart 처리 자동 실행 (실패해도 업로드는 유지)
+    try {
+      const procRes = await apiFetch("/api/admin/r2/process-video", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ courseId, chapterId }),
+      });
+      if (!procRes.ok) {
+        status.textContent = "업로드 완료 (최적화 나중에 가능 — 재처리 버튼 사용)";
+        status.className = "form-status";
+      } else {
+        const { jobId } = await procRes.json();
+        await new Promise((resolve) => {
+          const poll = setInterval(async () => {
+            try {
+              const r = await apiFetch(`/api/admin/r2/process-status/${jobId}`);
+              const d = await r.json();
+              if (d.status === "done") {
+                clearInterval(poll);
+                status.textContent = "업로드 및 최적화 완료!";
+                status.className = "form-status success";
+                resolve();
+              } else if (d.status === "error") {
+                clearInterval(poll);
+                status.textContent = "업로드 완료 (최적화 오류: " + d.error + ")";
+                status.className = "form-status";
+                resolve();
+              }
+            } catch { clearInterval(poll); resolve(); }
+          }, 3000);
+        });
+      }
+    } catch {
+      status.textContent = "업로드 완료 (최적화 요청 실패 — 재처리 버튼으로 재시도)";
+      status.className = "form-status";
+    }
+
     document.getElementById("r2FileInput").value = "";
     loadR2Files();
   } catch (err) {
@@ -594,6 +696,17 @@ function renderCourses() {
         </div>
       </div>
 
+      <div style="display:flex;align-items:center;gap:6px;padding:6px 0;border-top:1px solid var(--border);margin-top:4px">
+        <span style="font-size:11px;color:var(--muted);white-space:nowrap">공통 초대링크</span>
+        <input type="text" readonly id="sharedLink_${c.id}"
+          value="${escHtml(`${(window.CARNIVAL_LION_API_URL || '').replace(/\/$/, '')}/invite/course/${c.sharedInviteToken || ''}`)}"
+          style="flex:1;padding:4px 8px;border:1px solid var(--border);border-radius:6px;font-size:11px;
+                 background:var(--bg);color:var(--text);cursor:text"
+          onclick="this.select()">
+        <button class="ghost-action micro" onclick="copySharedLink('${c.id}')">복사</button>
+        <button class="ghost-action micro danger" onclick="resetSharedLink('${c.id}')">재생성</button>
+      </div>
+
       <div class="chapter-list" id="chapterList_${c.id}">
         ${(c.chapters || []).map((ch) => `
           <div class="chapter-row" style="flex-wrap:wrap;gap:6px">
@@ -617,6 +730,28 @@ function renderCourses() {
     </div>`;
   }).join("");
 }
+
+async function copySharedLink(courseId) {
+  const el = document.getElementById(`sharedLink_${courseId}`);
+  if (!el) return;
+  try {
+    await navigator.clipboard.writeText(el.value);
+    const btn = el.nextElementSibling;
+    const orig = btn.textContent;
+    btn.textContent = "복사됨!";
+    setTimeout(() => { btn.textContent = orig; }, 1500);
+  } catch { el.select(); document.execCommand("copy"); }
+}
+window.copySharedLink = copySharedLink;
+
+async function resetSharedLink(courseId) {
+  if (!confirm("초대링크를 재생성하면 기존 링크는 무효화됩니다. 계속하시겠습니까?")) return;
+  const res = await apiFetch(`/api/admin/courses/${courseId}/reset-invite-token`, { method: "POST" });
+  if (!res.ok) { const d = await res.json(); alert(d.error || "재생성 실패"); return; }
+  state = await res.json();
+  renderCourses();
+}
+window.resetSharedLink = resetSharedLink;
 
 async function updateChapterAssignment(courseId, chapterId) {
   const el = document.getElementById(`assign_${chapterId}`);

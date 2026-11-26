@@ -18,6 +18,7 @@
     "@aws-sdk/client-s3": "^3.1101.0",
     "@aws-sdk/s3-request-presigner": "^3.1101.0",
     "@supabase/supabase-js": "^2.49.10",
+    "dotenv": "^18.0.4",
     "nodemailer": "^9.0.3"
   }
 }

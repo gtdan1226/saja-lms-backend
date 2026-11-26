@@ -38,6 +38,10 @@
   .error-box { background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 11px 13px; color: #b91c1c; font-size: 13px; margin-bottom: 14px; display: none; }
   .loading-card { text-align: center; padding: 40px 0; color: var(--muted); font-size: 14px; }
   .success-card { text-align: center; padding: 20px 0; }
+  .tab-row { display: flex; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 22px; }
+  .tab-btn { flex: 1; padding: 10px; font-size: 13px; font-weight: 600; background: none; border: none; color: var(--muted); cursor: pointer; margin-top: 0; border-radius: 0; transition: background .15s, color .15s; }
+  .tab-btn.active { background: var(--teal); color: #fff; }
+  .tab-btn:hover:not(.active) { background: var(--border); }
   .success-icon { font-size: 40px; margin-bottom: 12px; }
   .success-title { font-size: 18px; font-weight: 700; margin-bottom: 8px; }
   .success-sub { color: var(--muted); font-size: 13px; line-height: 1.6; }
@@ -57,6 +61,8 @@
 const API = (window.CARNIVAL_LION_API_URL || '').replace(/\/$/, '');
 const params = new URLSearchParams(location.search);
 const token = params.get('token') || '';
+const courseToken = params.get('courseToken') || '';
+const courseName = params.get('courseName') || '강의';
 
 function getDeviceId() {
   let id = localStorage.getItem('clms_device_id');
@@ -68,13 +74,13 @@ function getDeviceId() {
 }
 
 async function init() {
+  if (courseToken) { showCourseForm(); return; }
   if (!token) { showError('초대 링크가 없습니다. 관리자에게 문의하세요.'); return; }
   try {
     const res = await fetch(API + '/api/auth/invite-check?token=' + encodeURIComponent(token));
     const data = await res.json();
     if (!res.ok) {
       if (res.status === 409) {
-        // Already registered
         showAlreadyRegistered(data.error);
       } else {
         showError(data.error || '유효하지 않은 초대 링크입니다.');
@@ -178,6 +184,124 @@ function showForm(email, name) {
       btn.textContent = '가입 완료 및 강의실 입장';
     }
   });
+}
+
+function showCourseForm(prefillEmail = '') {
+  document.getElementById('mainCard').innerHTML = `
+    <div class="logo"><div class="logo-icon">🦁</div><strong style="font-size:14px">카니발 라이언 LMS</strong></div>
+    <h1>강의실 등록</h1>
+    <p class="subtitle" style="margin-bottom:14px"><strong>${escHtml(courseName)}</strong> 강의실에 등록합니다.</p>
+    <div class="tab-row">
+      <button class="tab-btn active" id="tabNew" onclick="switchCourseTab('new')">신규 회원</button>
+      <button class="tab-btn" id="tabExist" onclick="switchCourseTab('exist')">기존 회원</button>
+    </div>
+    <div class="error-box" id="errBox"></div>
+    <div id="tabContent"></div>`;
+
+  window.switchCourseTab = function(tab) {
+    document.getElementById('tabNew').classList.toggle('active', tab === 'new');
+    document.getElementById('tabExist').classList.toggle('active', tab === 'exist');
+    document.getElementById('errBox').style.display = 'none';
+    const el = document.getElementById('tabContent');
+    if (tab === 'new') {
+      el.innerHTML = `
+        <form id="regForm">
+          <div class="field"><label for="emailInput">이메일 <span class="req">*</span></label>
+            <input type="email" id="emailInput" placeholder="이메일 주소 입력" required autocomplete="email" value="${escHtml(prefillEmail)}"></div>
+          <div class="field"><label for="nameInput">이름 <span class="req">*</span></label>
+            <input type="text" id="nameInput" placeholder="실명 입력" required></div>
+          <div class="field"><label for="phoneInput">연락처</label>
+            <input type="tel" id="phoneInput" placeholder="010-0000-0000"></div>
+          <div class="field"><label for="pwInput">비밀번호 <span class="req">*</span></label>
+            <input type="password" id="pwInput" placeholder="8자 이상" required autocomplete="new-password">
+            <p class="pw-hint">영문·숫자 조합 8자 이상</p></div>
+          <div class="field"><label for="pwInput2">비밀번호 확인 <span class="req">*</span></label>
+            <input type="password" id="pwInput2" placeholder="비밀번호 재입력" required autocomplete="new-password"></div>
+          <div class="consent-row">
+            <input type="checkbox" id="consentCheck">
+            <label for="consentCheck">개인정보 수집 및 이용에 동의합니다.<br>
+              <span>수집 항목: 이름, 이메일, 연락처 / 목적: 회원관리 및 강의 운영 / 보유기간: 서비스 이용 기간</span></label>
+          </div>
+          <button type="submit" id="submitBtn">가입 완료 및 강의실 입장</button>
+        </form>`;
+      document.getElementById('regForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const email = document.getElementById('emailInput').value.trim().toLowerCase();
+        const name2 = document.getElementById('nameInput').value.trim();
+        const phone = document.getElementById('phoneInput').value.trim();
+        const pw = document.getElementById('pwInput').value;
+        const pw2 = document.getElementById('pwInput2').value;
+        const consent = document.getElementById('consentCheck').checked;
+        const errBox = document.getElementById('errBox');
+        const btn = document.getElementById('submitBtn');
+        errBox.style.display = 'none';
+        if (!email) { errBox.textContent = '이메일을 입력해 주세요.'; errBox.style.display = 'block'; return; }
+        if (!name2) { errBox.textContent = '이름을 입력해 주세요.'; errBox.style.display = 'block'; return; }
+        if (pw.length < 8) { errBox.textContent = '비밀번호는 8자 이상이어야 합니다.'; errBox.style.display = 'block'; return; }
+        if (pw !== pw2) { errBox.textContent = '비밀번호가 일치하지 않습니다.'; errBox.style.display = 'block'; return; }
+        if (!consent) { errBox.textContent = '개인정보 수집 및 이용에 동의해야 합니다.'; errBox.style.display = 'block'; return; }
+        btn.disabled = true; btn.textContent = '처리 중...';
+        try {
+          const res = await fetch(API + '/api/auth/course-register', {
+            method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ courseToken, email, name: name2, phone, password: pw, privacyConsent: true, deviceId: getDeviceId() }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            if (res.status === 409) {
+              errBox.textContent = '이미 가입된 이메일입니다. 기존 회원 탭에서 로그인해 주세요.';
+              errBox.style.display = 'block';
+              switchCourseTab('exist');
+              setTimeout(() => { const el = document.getElementById('loginEmail'); if (el) { el.value = email; } }, 50);
+              return;
+            }
+            errBox.textContent = data.error || '가입 실패'; errBox.style.display = 'block'; return;
+          }
+          showSuccess();
+        } catch {
+          errBox.textContent = '서버에 연결할 수 없습니다.'; errBox.style.display = 'block';
+        } finally {
+          btn.disabled = false; btn.textContent = '가입 완료 및 강의실 입장';
+        }
+      });
+    } else {
+      el.innerHTML = `
+        <form id="loginForm">
+          <div class="field"><label for="loginEmail">이메일 <span class="req">*</span></label>
+            <input type="email" id="loginEmail" placeholder="이메일 주소 입력" required autocomplete="email" value="${escHtml(prefillEmail)}"></div>
+          <div class="field"><label for="loginPw">비밀번호 <span class="req">*</span></label>
+            <input type="password" id="loginPw" placeholder="비밀번호 입력" required autocomplete="current-password"></div>
+          <button type="submit" id="loginBtn">로그인 및 강의실 입장</button>
+        </form>`;
+      document.getElementById('loginForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const email = document.getElementById('loginEmail').value.trim().toLowerCase();
+        const pw = document.getElementById('loginPw').value;
+        const errBox = document.getElementById('errBox');
+        const btn = document.getElementById('loginBtn');
+        errBox.style.display = 'none';
+        if (!email || !pw) { errBox.textContent = '이메일과 비밀번호를 입력해 주세요.'; errBox.style.display = 'block'; return; }
+        btn.disabled = true; btn.textContent = '처리 중...';
+        try {
+          const res = await fetch(API + '/api/auth/course-login', {
+            method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ courseToken, email, password: pw }),
+          });
+          const data = await res.json();
+          if (!res.ok) { errBox.textContent = data.error || '로그인 실패'; errBox.style.display = 'block'; return; }
+          showSuccess();
+        } catch {
+          errBox.textContent = '서버에 연결할 수 없습니다.'; errBox.style.display = 'block';
+        } finally {
+          btn.disabled = false; btn.textContent = '로그인 및 강의실 입장';
+        }
+      });
+    }
+  };
+
+  switchCourseTab('new');
 }
 
 function showSuccess() {
