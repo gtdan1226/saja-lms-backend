@@ -1600,7 +1600,19 @@ async function handleApi(req, res, url) {
       requireAdmin(req, db);
       const page = url.searchParams.get("page") || "1";
       const limit = url.searchParams.get("limit") || "20";
-      const data = await imwebGet("/v2/shop/orders", { offset: page, limit });
+      const params = { offset: page, limit, order_version: url.searchParams.get("order_version") || "v2" };
+      if (!["v1", "v2"].includes(params.order_version)) throw httpError(400, "주문 버전을 확인해 주세요.");
+      const from = url.searchParams.get("order_date_from"), to = url.searchParams.get("order_date_to");
+      if (from || to) {
+        if (!/^\d{9,11}$/.test(from || "") || !/^\d{9,11}$/.test(to || "") || Number(to) < Number(from) || Number(to) - Number(from) > 93 * 86400) throw httpError(400, "주문 기간은 최대 3개월 범위로 선택해 주세요.");
+        params.order_date_from = from; params.order_date_to = to;
+      }
+      const status = url.searchParams.get("status");
+      if (status) {
+        if (!["PAY_WAIT","PAY_COMPLETE","STANDBY","DELIVERING","COMPLETE","CANCEL","RETURN","EXCHANGE","PURCHASE_CONFIRMATION"].includes(status)) throw httpError(400,"주문 상태를 확인해 주세요.");
+        params.status = status;
+      }
+      const data = await imwebGet("/v2/shop/orders", params);
       ok(data);
     } catch (e) { fail(e.status || 500, e.message); }
     return;
@@ -2125,7 +2137,18 @@ async function getImwebToken() {
   return _imwebToken;
 }
 
+let imwebReadQueue = Promise.resolve(), lastImwebRead = 0;
 async function imwebGet(path, params = {}) {
+  const run = imwebReadQueue.then(async () => {
+    const delay = Math.max(0, 1200 - (Date.now() - lastImwebRead));
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    lastImwebRead = Date.now();
+    return imwebGetOnce(path, params);
+  });
+  imwebReadQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+async function imwebGetOnce(path, params = {}) {
   const token = await getImwebToken();
   const qs = Object.keys(params).length ? "?" + new URLSearchParams(params).toString() : "";
   const res = await fetch(`https://api.imweb.me${path}${qs}`, {
