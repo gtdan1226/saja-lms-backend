@@ -639,8 +639,18 @@ async function handleApi(req, res, url) {
 
   // ── Health ──
   if (req.method === "GET" && url.pathname === "/api/health") {
-    ok({ ok: true, mode: supabase ? "supabase" : "local-file", supabaseConnected: !!supabase,
-         r2Connected: !!r2, mailerConnected: mailReady, appUrl, apiUrl });
+    let databaseAvailable = !supabase;
+    if (supabase) {
+      try {
+        const { error } = await supabase.from("lms_state").select("id").limit(1).abortSignal(AbortSignal.timeout(5000));
+        databaseAvailable = !error;
+      } catch (_) { databaseAvailable = false; }
+    }
+    const health = { ok: databaseAvailable, mode: supabase ? "supabase" : "local-file",
+      supabaseConfigured: !!supabase, supabaseConnected: !!supabase && databaseAvailable,
+      r2Connected: !!r2, mailerConnected: mailReady, appUrl, apiUrl };
+    if (!databaseAvailable) { fail(503, "database_unavailable", health); return; }
+    ok(health);
     return;
   }
 
